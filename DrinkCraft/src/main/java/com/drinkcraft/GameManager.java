@@ -16,6 +16,7 @@ import org.bukkit.Sound;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.Location;
 import org.bukkit.Particle;
 import org.bukkit.entity.Player;
@@ -27,6 +28,13 @@ import org.bukkit.scoreboard.DisplaySlot;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Scoreboard;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -765,6 +773,7 @@ public final class GameManager {
         updateLegendaryBars(); // legendaries are listed on the sidebar
         rules.show(p);
         if (teamPicking) sendTeamButtons(p); // joined while teams are being picked
+        offerRestore(p);
         if (openingPending && lockUntilGo) {
             lock(p); // joined during the intro
         } else if (paused) {
@@ -1500,10 +1509,35 @@ public final class GameManager {
 
     private void runStep(List<Effects.Step> steps, int i) {
         if (state != State.SPINNING || i >= steps.size()) return;
-        steps.get(i).action().run();
+        boolean failed = !runSafely(steps.get(i), "roll");
         if (i + 1 < steps.size() && state == State.SPINNING) {
             long delay = Math.max(1, steps.get(i + 1).delay());
             spinTask = Bukkit.getScheduler().runTaskLater(plugin, () -> runStep(steps, i + 1), delay);
+        } else if (failed && i + 1 >= steps.size() && state == State.SPINNING) {
+            // The last step is the one that starts the round. It broke, so nothing else would ever move the
+            // game on: it'd sit "spinning" until /drink end. Drop this roll instead and let the next one come.
+            endRound();
+            if (openingPending) {
+                openingPending = false;
+                releaseEveryone();
+            }
+            broadcast(Component.text("That roll hit an error - skipping it. (Details are in the server log.)", NamedTextColor.GRAY));
+            rollAgainSoon(100);
+        }
+    }
+
+    /**
+     * Run one animation step. A step that throws is logged and skipped rather than ending the chain: an
+     * exception escaping here used to leave the game stuck mid-animation for good, and the only way out
+     * was /drink end, which throws the game away. false = the step failed.
+     */
+    private boolean runSafely(Effects.Step step, String what) {
+        try {
+            step.action().run();
+            return true;
+        } catch (Exception | LinkageError ex) {
+            log.log(java.util.logging.Level.SEVERE, "A step of the " + what + " animation failed - skipping it", ex);
+            return false;
         }
     }
 
@@ -3061,6 +3095,7 @@ public final class GameManager {
         if (pollTask != null) pollTask.cancel();
         pollTask = null;
         for (Player p : Bukkit.getOnlinePlayers()) p.hideBossBar(bossBar);
+        saveSoon(); // (next tick: after this round's drinks are handed out)
     }
 
     /** Cancel the current spin or round with no drinks. */
@@ -3572,6 +3607,7 @@ public final class GameManager {
     /** Something on the story's sidebar block changed. */
     void storyChanged() {
         updateLegendaryBars();
+        saveSoon(); // (next tick: the change that called this may not be finished yet, e.g. entering the gathering)
     }
 
     // ------------------------------------------------------------ legendary vote
@@ -3709,6 +3745,11 @@ public final class GameManager {
         if (!teamMode && !mode.equals("ffa")) return "Pick a mode: /drink start ffa  or  /drink start teams";
         if (!teamMode) teamPicking = false;
         if (state != State.IDLE || fxRunning) return "Something's already running - /drink stop first.";
+        // A game is under way (it got past its intro): starting again would throw it away. Between rounds
+        // this used to go through, e.g. from an old [ FREE FOR ALL ] button still in someone's chat.
+        if (gameStartedAt != 0 && (sessionStarted || openingPending)) {
+            return "A game is already running - /drink end it first.";
+        }
         List<Player> ps = participants();
         if (ps.isEmpty()) return "Nobody to play (spectators don't count).";
         if (teamMode && ps.size() < 2) return "Teams need at least 2 players.";
@@ -3740,17 +3781,7 @@ public final class GameManager {
         else teams.disable();
         teamPicking = false;
         teamPicks.clear();
-        setupScoreboard();
-        setAutoSpin(configAutoSeconds, false);
-        // Teams: counting tasks add up across the whole team
-        Challenge.teamOf = p -> teams.enabled() && teams.sideOf(p) != null ? teams.sideOf(p).name() : null;
-        Challenge.membersOf = side -> {
-            List<Player> m = new ArrayList<>();
-            for (Player p : participants()) if (teams.sideOf(p) != null && teams.sideOf(p).name().equals(side)) m.add(p);
-            return m;
-        };
-        // Story "team: all" tasks need the whole team (latched when each Challenge is made)
-        Challenge.teamAllOf = t -> storyActive && teams.enabled() && story.teamAll(t);
+        setupGame(configAutoSeconds);
         gameStartedAt = System.currentTimeMillis(); // odds scale from here
         gamesStarted++;
         // Story: game.length-minutes is ignored (the dragon ends it), story.max-minutes is the only cap
@@ -3809,7 +3840,25 @@ public final class GameManager {
         }));
         fxRunning = true;
         runFx(steps, 0);
+        // From here a crash no longer loses the game: save now, then every minute
+        startSaveTimer();
+        saveGame();
         return null;
+    }
+
+    /** The scoreboard, auto-roll and team hooks a game runs on (shared by /drink start and /drink restore). */
+    private void setupGame(int autoRoll) {
+        setupScoreboard();
+        setAutoSpin(autoRoll, false);
+        // Teams: counting tasks add up across the whole team
+        Challenge.teamOf = p -> teams.enabled() && teams.sideOf(p) != null ? teams.sideOf(p).name() : null;
+        Challenge.membersOf = side -> {
+            List<Player> m = new ArrayList<>();
+            for (Player p : participants()) if (teams.sideOf(p) != null && teams.sideOf(p).name().equals(side)) m.add(p);
+            return m;
+        };
+        // Story "team: all" tasks need the whole team (latched when each Challenge is made)
+        Challenge.teamAllOf = t -> storyActive && teams.enabled() && story.teamAll(t);
     }
 
     // ============================================================ story mode
@@ -3994,6 +4043,10 @@ public final class GameManager {
 
     /** /drink end - stop everything, then the awards ceremony and final scores. */
     public void endGame() {
+        // The game is over: nothing left to restore. (Only a real game: a stray /drink end in the
+        // lobby after a crash mustn't throw away the save that's waiting for /drink restore.)
+        stopSaveTimer();
+        if (gameStartedAt != 0) deleteSave();
         setDoubleTime(0);
         endShrink();
         giftsUntil = 0;
@@ -4052,7 +4105,7 @@ public final class GameManager {
             fxRunning = false;
             return;
         }
-        steps.get(i).action().run();
+        runSafely(steps.get(i), "reveal");
         if (i + 1 < steps.size()) {
             long delay = Math.max(1, steps.get(i + 1).delay());
             fxTask = Bukkit.getScheduler().runTaskLater(plugin, () -> runFx(steps, i + 1), delay);
@@ -4112,9 +4165,348 @@ public final class GameManager {
         return true;
     }
 
+    // ============================================================ save / restore
+
+    /*
+     * plugins/DrinkCraft/game-save.yml: enough to carry on a game after a crash or a restart.
+     * A restore picks up BETWEEN rounds. The round that was running is lost, and so is the progress
+     * on running legendaries: side legendaries start again from zero, story beats are revealed again.
+     * Saved: story or classic, ffa/teams and the team count, everyone's team and the team points,
+     * PlayerStats by UUID, skips used, auto-roll seconds, paused, the clock as time played and time
+     * left (never wall-clock times: the server may have been down for hours), rolls this game, rolls
+     * since the last ???, legendaries done, whether the first legendary was shown, when the next side
+     * legendary is due, the side legendaries running (by name), the streak, double/reverse rounds,
+     * the start biome and the no-repeat history. The story's part: StoryMode.save.
+     * Not saved: timed effects (buddies, gifts, double time, shrink, body swap, rule cards) - they end.
+     */
+    private static final String SAVE_FILE = "game-save.yml";
+    private BukkitTask saveTask;           // saves every minute while a game runs
+    private boolean saveQueued;            // a saveSoon is waiting for the next tick
+    private boolean noSave;                // shutting down: the last save is written, nothing may overwrite it
+    private final Set<UUID> toldAboutSave = new java.util.HashSet<>(); // admins shown [ RESTORE ] since the server started
+
+    private File saveFile() {
+        return new File(plugin.getDataFolder(), SAVE_FILE);
+    }
+
+    /** A /drink start game is under way (the same test startGame uses to refuse a second one). */
+    private boolean gameRunning() {
+        return gameStartedAt != 0 && (sessionStarted || openingPending);
+    }
+
+    private void startSaveTimer() {
+        stopSaveTimer();
+        saveTask = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
+            if (gameStartedAt == 0) stopSaveTimer();
+            else saveGame();
+        }, 1200L, 1200L);
+    }
+
+    private void stopSaveTimer() {
+        if (saveTask != null) saveTask.cancel();
+        saveTask = null;
+    }
+
+    /** Save on the next tick, once whatever is changing the game right now has finished. */
+    private void saveSoon() {
+        // (never while the plugin is disabling: the scheduler refuses new tasks then)
+        if (saveQueued || noSave || !gameRunning() || !plugin.isEnabled()) return;
+        saveQueued = true;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            saveQueued = false;
+            saveGame();
+        });
+    }
+
+    /** Write the save file. Does nothing when no game is running. A failed save is logged, never thrown. */
+    public void saveGame() {
+        if (noSave || !gameRunning()) return;
+        try {
+            long now = System.currentTimeMillis();
+            long ref = paused ? pausedAt : now; // the clocks stood still while paused
+            YamlConfiguration y = new YamlConfiguration();
+            y.set("saved-at", now);
+            y.set("plugin-version", plugin.getPluginMeta().getVersion());
+            y.set("story", storyActive);
+            y.set("mode", teams.enabled() ? "teams" : "ffa");
+            y.set("team-count", teamCount);
+            teams.save(y.createSection("teams"));
+            ConfigurationSection st = y.createSection("stats");
+            for (Map.Entry<UUID, PlayerStats> e : stats.entrySet()) {
+                saveStats(st.createSection(e.getKey().toString()), e.getValue());
+            }
+            List<String> skips = new ArrayList<>();
+            for (UUID id : skipsUsed) skips.add(id.toString());
+            y.set("skips-used", skips);
+            y.set("auto-seconds", autoSeconds);
+            y.set("paused", paused);
+            y.set("played-ms", Math.max(0, ref - gameStartedAt));
+            y.set("left-ms", gameEndsAt == 0 ? -1 : Math.max(0, gameEndsAt - ref));
+            y.set("next-legendary-ms", nextLegendaryAt == 0 ? -1 : Math.max(0, nextLegendaryAt - ref));
+            y.set("rolls-this-game", rollsThisGame);
+            y.set("rolls-since-mystery", rollsSinceMystery);
+            y.set("legendaries-done", legendariesDone);
+            y.set("first-legend-shown", firstLegendShown);
+            y.set("streak.key", streakKey);
+            y.set("streak.name", streakName);
+            y.set("streak.count", streakCount);
+            y.set("double-rounds", doubleRounds);
+            y.set("reverse-rounds", reverseRounds);
+            y.set("start-biome", startBiome);
+            List<String> sides = new ArrayList<>();
+            for (ActiveLegendary l : legendaries) if (l.side()) sides.add(l.task().name());
+            y.set("side-legendaries", sides);
+            for (Map.Entry<Tier, java.util.ArrayDeque<Task>> e : recent.entrySet()) {
+                List<String> names = new ArrayList<>();
+                for (Task t : e.getValue()) names.add(t.name());
+                y.set("recent." + e.getKey().name(), names);
+            }
+            if (storyActive) story.save(y.createSection("story-state"), ref);
+
+            // Write a temp file, forced to disk, then swap it in: a crash mid-write (the host's PC has
+            // been bluescreening) leaves the last good save behind, never a half-written one
+            Path file = saveFile().toPath();
+            Path tmp = file.resolveSibling(SAVE_FILE + ".tmp");
+            Files.createDirectories(file.getParent());
+            Files.write(tmp, y.saveToString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, StandardOpenOption.SYNC);
+            try {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception | LinkageError e) {
+            log.warning("Couldn't save the game to " + SAVE_FILE + ": " + e);
+        }
+    }
+
+    private void deleteSave() {
+        try {
+            Path file = saveFile().toPath();
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(file.resolveSibling(SAVE_FILE + ".tmp"));
+        } catch (Exception e) {
+            log.warning("Couldn't delete " + SAVE_FILE + ": " + e);
+        }
+    }
+
+    /** The save file, or null if there's none (or it's empty or unreadable). */
+    private YamlConfiguration readSave() {
+        File f = saveFile();
+        if (!f.isFile()) return null;
+        YamlConfiguration y = YamlConfiguration.loadConfiguration(f);
+        return y.getLong("saved-at", 0) > 0 ? y : null;
+    }
+
+    /** When a save was written, in the server's time zone: "Fri 4 Dec, 21:40". */
+    private static String savedWhen(YamlConfiguration y) {
+        return java.time.format.DateTimeFormatter.ofPattern("EEE d MMM, HH:mm", Locale.ENGLISH)
+                .withZone(java.time.ZoneId.systemDefault())
+                .format(java.time.Instant.ofEpochMilli(y.getLong("saved-at")));
+    }
+
+    private static void saveStats(ConfigurationSection c, PlayerStats s) {
+        c.set("name", s.name);
+        c.set("points", s.points);
+        c.set("sips", s.sips);
+        c.set("wins", s.wins);
+        c.set("legendary-wins", s.legendaryWins);
+        c.set("hitman-wins", s.hitmanWins);
+        c.set("boss-wins", s.bossWins);
+        c.set("craft-wins", s.craftWins);
+        c.set("dragon-kills", s.dragonKills);
+        c.set("fastest-win-ms", s.fastestWinMs);
+        c.set("best-streak", s.bestStreak);
+        c.set("deaths", s.deaths);
+        c.set("mob-kills", s.mobKills);
+        c.set("blocks-broken", s.blocksBroken);
+        c.set("rule-breaks", s.ruleBreaks);
+        c.set("last-places", s.lastPlaces);
+        c.set("times-on-fire", s.timesOnFire);
+    }
+
+    private static PlayerStats loadStats(ConfigurationSection c) {
+        PlayerStats s = new PlayerStats(c.getString("name", "?"));
+        s.points = c.getInt("points");
+        s.sips = c.getInt("sips");
+        s.wins = c.getInt("wins");
+        s.legendaryWins = c.getInt("legendary-wins");
+        s.hitmanWins = c.getInt("hitman-wins");
+        s.bossWins = c.getInt("boss-wins");
+        s.craftWins = c.getInt("craft-wins");
+        s.dragonKills = c.getInt("dragon-kills");
+        s.fastestWinMs = c.getLong("fastest-win-ms", Long.MAX_VALUE);
+        s.bestStreak = c.getInt("best-streak");
+        s.deaths = c.getInt("deaths");
+        s.mobKills = c.getInt("mob-kills");
+        s.blocksBroken = c.getInt("blocks-broken");
+        s.ruleBreaks = c.getInt("rule-breaks");
+        s.lastPlaces = c.getInt("last-places");
+        s.timesOnFire = c.getInt("times-on-fire");
+        return s;
+    }
+
+    /** A task in the pool the next roll uses, by its name (null = not in it any more). */
+    private Task taskNamed(Tier tier, String name) {
+        for (Task t : activePool().get(tier)) if (t.name().equals(name)) return t;
+        return null;
+    }
+
+    /** On plugin enable: mention a save that's waiting for /drink restore. */
+    public void logSave() {
+        YamlConfiguration y = readSave();
+        if (y == null) return;
+        log.info("Found a saved " + (y.getBoolean("story") ? "story" : "classic") + " game from " + savedWhen(y)
+                + " (" + SAVE_FILE + ") - an admin can continue it with /drink restore.");
+    }
+
+    /** An admin joined while a saved game is waiting: offer the restore (once each per server start). */
+    private void offerRestore(Player p) {
+        if (gameRunning() || toldAboutSave.contains(p.getUniqueId()) || !p.hasPermission(DrinkCraft.ADMIN_PERMISSION)) return;
+        YamlConfiguration y = readSave();
+        if (y == null) return;
+        toldAboutSave.add(p.getUniqueId());
+        String when = savedWhen(y);
+        // (a moment after joining, so it isn't lost among the join messages)
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (!p.isOnline() || gameRunning()) return;
+            p.sendMessage(Component.text("[DrinkCraft] ", NamedTextColor.DARK_AQUA)
+                    .append(Component.text("A saved DrinkCraft game from " + when + " can be continued with /drink restore  ",
+                            NamedTextColor.YELLOW))
+                    .append(Component.text("[ RESTORE ]", NamedTextColor.GREEN, TextDecoration.BOLD)
+                            .clickEvent(ClickEvent.runCommand("/drink restore"))
+                            .hoverEvent(HoverEvent.showText(Component.text("Carry on the saved game where it left off")))));
+        }, 40L);
+    }
+
+    /**
+     * /drink restore - carry on the saved game, between rounds. Nobody is teleported, inventories
+     * are left alone and there's no intro: the board comes back and auto-roll carries on.
+     * Returns an error, or null.
+     */
+    public String restoreGame() {
+        if (gameRunning()) return "A game is running - /drink end it first.";
+        if (state != State.IDLE || fxRunning) return "Something's already running - /drink stop first.";
+        YamlConfiguration y = readSave();
+        if (y == null) return "There's no saved game to restore.";
+        long now = System.currentTimeMillis();
+        cancelTeamPick();
+
+        // Story or classic (the story first: the pool the rest is looked up in depends on its chapter)
+        storyActive = y.getBoolean("story");
+        storyNext = storyActive; // (so /drink mode shows what's being played)
+        ConfigurationSection ss = y.getConfigurationSection("story-state");
+        if (storyActive && ss != null) story.load(ss, now);
+        else if (storyActive) story.begin();
+        else story.reset();
+
+        // Teams and scores. Offline players get theirs back when they rejoin (both are keyed by UUID).
+        teamCount = Math.max(2, Math.min(TeamManager.MAX_TEAMS, y.getInt("team-count", 2)));
+        teams.load(y.getConfigurationSection("teams"));
+        stats.clear();
+        ConfigurationSection st = y.getConfigurationSection("stats");
+        if (st != null) {
+            for (String k : st.getKeys(false)) {
+                ConfigurationSection c = st.getConfigurationSection(k);
+                if (c == null) continue;
+                try {
+                    stats.put(UUID.fromString(k), loadStats(c));
+                } catch (IllegalArgumentException ignored) {
+                    // not a UUID: skip it
+                }
+            }
+        }
+        skipsUsed.clear();
+        for (String id : y.getStringList("skips-used")) {
+            try {
+                skipsUsed.add(UUID.fromString(id));
+            } catch (IllegalArgumentException ignored) {
+                // not a UUID: skip it
+            }
+        }
+
+        // The clock, rebuilt from now
+        gameStartedAt = now - Math.max(0, y.getLong("played-ms"));
+        long left = y.getLong("left-ms", -1);
+        gameEndsAt = left < 0 ? 0 : now + left;
+        lastWarnedMinute = -1;
+        gamesStarted++; // (a delayed end left over from before can't hit this game)
+        rollsThisGame = y.getInt("rolls-this-game");
+        rollsSinceMystery = y.getInt("rolls-since-mystery");
+        legendariesDone = y.getInt("legendaries-done");
+        endingOnLegendaries = false;
+        firstLegendShown = y.getBoolean("first-legend-shown");
+        streakKey = y.getString("streak.key");
+        streakName = y.getString("streak.name");
+        streakCount = y.getInt("streak.count");
+        doubleRounds = y.getInt("double-rounds");
+        reverseRounds = y.getInt("reverse-rounds");
+        startBiome = y.getString("start-biome");
+        recent.clear();
+        for (Tier t : Tier.values()) {
+            java.util.ArrayDeque<Task> q = new java.util.ArrayDeque<>();
+            for (String n : y.getStringList("recent." + t.name())) {
+                Task task = taskNamed(t, n);
+                if (task != null && !q.contains(task)) q.addLast(task);
+            }
+            if (!q.isEmpty()) recent.put(t, q);
+        }
+
+        // Straight back into the game: out of the lobby, no intro, then the board as /drink start sets it up
+        openingPending = false;
+        sessionStarted = true;
+        paused = false;
+        pausePending = false;
+        releaseEveryone();
+        setupGame(Math.max(0, y.getInt("auto-seconds", configAutoSeconds)));
+
+        // Side legendaries start again from zero (the story reveals its own beats again)
+        List<Task> avail = availableLegendaries();
+        List<String> restarted = new ArrayList<>();
+        for (String n : y.getStringList("side-legendaries")) {
+            for (Task t : avail) {
+                if (!t.name().equals(n) || restarted.contains(n) || sideCount() >= sideCap()) continue;
+                startLegendary(t, false);
+                restarted.add(n);
+                break;
+            }
+        }
+        long next = y.getLong("next-legendary-ms", -1);
+        nextLegendaryAt = next < 0 ? 0 : now + next; // (after the restarts above, which move it)
+        updateLegendaryBars();
+
+        long mins = Math.max(0, (now - y.getLong("saved-at")) / 60_000);
+        broadcast(Component.text("Game restored: " + (storyActive ? story.chapterLabel() : "classic game") + ", saved "
+                + mins + " minute" + (mins == 1 ? "" : "s") + " ago.", NamedTextColor.GREEN, TextDecoration.BOLD));
+        broadcast(Component.text("Scores, teams and skips are back. The round that was running is gone"
+                + (restarted.isEmpty() ? "" : ", and these legendaries start again from zero: " + String.join(", ", restarted))
+                + ".", NamedTextColor.GRAY));
+        if (y.getBoolean("paused")) doPause();
+
+        // Saved in the few seconds between the game's last win and the awards: finish it off
+        if (storyActive && story.dragonDead()) {
+            scheduleStoryEnd();
+        } else if (endsOnLegendaries() && legendariesDone >= endAfterLegendaries) {
+            endingOnLegendaries = true;
+            final int game = gamesStarted;
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                endingOnLegendaries = false;
+                if (gameStartedAt != 0 && gamesStarted == game) endGame();
+            }, 120L);
+        }
+        startSaveTimer();
+        saveGame();
+        return null;
+    }
+
     // ================================================================ shutdown
 
     public void shutdown() {
+        // Save before anything below resets the game, then never again: the rest of the shutdown
+        // (endRound, the story reset) must not overwrite it, and the save is kept for /drink restore
+        saveGame();
+        noSave = true;
+        stopSaveTimer();
         restoreAllHelmets();
         if (spinTask != null) spinTask.cancel();
         autoSeconds = 0;

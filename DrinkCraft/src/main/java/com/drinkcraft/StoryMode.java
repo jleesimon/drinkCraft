@@ -11,6 +11,7 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
@@ -833,6 +834,135 @@ public final class StoryMode {
         lastDragonHitter = null;
         lastDragonHitAt = 0;
         dragonKilledBefore = null;
+    }
+
+    // ============================================================ save / restore
+
+    /** Every story beat. revealed, pending and the milestone only ever hold these, so they're saved by name. */
+    private static final List<Task> BEATS = List.of(FORTRESS, STRONGHOLD, DRAGON, M_NETHER, M_BLAZE, M_EYE, M_PORTAL);
+
+    private static Task beat(String name) {
+        for (Task t : BEATS) if (t.name().equals(name)) return t;
+        return null;
+    }
+
+    /**
+     * The story's part of the save file. Kept: active, started, finishing, chapter, fortressDone,
+     * strongholdDone, dragonDead, portalOpened, the clocks goAt/chapterSince/fortressFoundAt/
+     * strongholdRevealedAt/gatheringAt (as ms before ref, -1 = not yet: the server may be down for
+     * hours, so wall-clock times would fire every fallback at once), revealed, pending, the milestone
+     * (+ waiting), portal and respawnSpot (world + xyz) and compassGiven.
+     * A story legendary that is running or mid-reveal goes to the front of pending, so restoring
+     * reveals it again the normal way (its progress starts over).
+     * Not kept, all rebuilt within a tick or two: lastGround (only used until the portal is known),
+     * the catch-up speed, End respawn flags, dragon damage for the kill credit, the /kill backstop's
+     * first look, barTicks.
+     * ref = the moment the clocks stopped at: now, or when the game was paused.
+     */
+    void save(ConfigurationSection s, long ref) {
+        s.set("active", active);
+        s.set("started", started);
+        s.set("finishing", finishing);
+        s.set("chapter", chapter.name());
+        s.set("go-ago", ago(goAt, ref));
+        s.set("chapter-ago", ago(chapterSince, ref));
+        s.set("fortress-found-ago", ago(fortressFoundAt, ref));
+        s.set("stronghold-revealed-ago", ago(strongholdRevealedAt, ref));
+        s.set("gathering-ago", ago(gatheringAt, ref));
+        s.set("fortress-done", fortressDone);
+        s.set("stronghold-done", strongholdDone);
+        s.set("dragon-dead", dragonDead);
+        s.set("portal-opened", portalOpened);
+        List<String> rev = new ArrayList<>();
+        for (Task t : revealed) rev.add(t.name());
+        s.set("revealed", rev);
+        List<String> queue = new ArrayList<>(gm.storyBeatNames(Kind.STORY));
+        if (revealing != null && !queue.contains(revealing.name())) queue.add(revealing.name());
+        for (Task t : pending) if (!queue.contains(t.name())) queue.add(t.name());
+        s.set("pending", queue);
+        if (milestone != null) s.set("milestone", milestone.name());
+        s.set("milestone-waiting", milestoneWaiting);
+        saveLoc(s, "portal", portal);
+        saveLoc(s, "respawn-spot", respawnSpot);
+        List<String> given = new ArrayList<>();
+        for (UUID id : compassGiven) given.add(id.toString());
+        s.set("compass-given", given);
+    }
+
+    /** Back from the save file (see save). The clocks are rebuilt from now. */
+    void load(ConfigurationSection s, long now) {
+        reset();
+        active = s.getBoolean("active", true);
+        started = s.getBoolean("started");
+        finishing = s.getBoolean("finishing");
+        Chapter c = Chapter.parse(s.getString("chapter"));
+        chapter = c == null ? Chapter.OVERWORLD : c;
+        goAt = at(s.getLong("go-ago", -1), now);
+        chapterSince = at(s.getLong("chapter-ago", -1), now);
+        fortressFoundAt = at(s.getLong("fortress-found-ago", -1), now);
+        strongholdRevealedAt = at(s.getLong("stronghold-revealed-ago", -1), now);
+        gatheringAt = at(s.getLong("gathering-ago", -1), now);
+        fortressDone = s.getBoolean("fortress-done");
+        strongholdDone = s.getBoolean("stronghold-done");
+        dragonDead = s.getBoolean("dragon-dead");
+        portalOpened = s.getBoolean("portal-opened");
+        for (String n : s.getStringList("revealed")) {
+            Task t = beat(n);
+            if (t != null) revealed.add(t);
+        }
+        for (String n : s.getStringList("pending")) {
+            Task t = beat(n);
+            if (t != null && !pending.contains(t)) pending.add(t);
+        }
+        // The milestone always comes back as "waiting": the next story tick starts it through
+        // startMilestone, which first checks whether someone already has the item
+        milestone = beat(s.getString("milestone"));
+        milestoneWaiting = milestone != null;
+        portal = loadLoc(s, "portal");
+        respawnSpot = loadLoc(s, "respawn-spot");
+        for (String id : s.getStringList("compass-given")) {
+            try {
+                compassGiven.add(UUID.fromString(id));
+            } catch (IllegalArgumentException ignored) {
+                // not a UUID: skip it
+            }
+        }
+    }
+
+    /** The chapter, for the "Game restored" line: "Chapter 2: The Nether". */
+    public String chapterLabel() {
+        return "Chapter " + (chapter.ordinal() + 1) + ": " + chapter.title;
+    }
+
+    private static long ago(long at, long ref) {
+        return at == 0 ? -1 : Math.max(0, ref - at);
+    }
+
+    private static long at(long ago, long now) {
+        return ago < 0 ? 0 : now - ago;
+    }
+
+    private static void saveLoc(ConfigurationSection s, String key, Location l) {
+        if (l == null || l.getWorld() == null) return;
+        s.set(key + ".world", l.getWorld().getName());
+        s.set(key + ".x", l.getX());
+        s.set(key + ".y", l.getY());
+        s.set(key + ".z", l.getZ());
+        s.set(key + ".yaw", (double) l.getYaw());
+    }
+
+    /** null if it wasn't saved or its world is gone (the story copes with no portal). */
+    private static Location loadLoc(ConfigurationSection s, String key) {
+        String name = s.getString(key + ".world");
+        if (name == null) return null;
+        World w = Bukkit.getWorld(name);
+        if (w == null) {
+            Bukkit.getLogger().warning("[DrinkCraft] Restore: the world '" + name + "' is gone - the story's " + key + " is forgotten.");
+            return null;
+        }
+        Location l = new Location(w, s.getDouble(key + ".x"), s.getDouble(key + ".y"), s.getDouble(key + ".z"));
+        l.setYaw((float) s.getDouble(key + ".yaw"));
+        return l;
     }
 
     // ============================================================ what may roll

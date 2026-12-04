@@ -3,6 +3,7 @@ package com.drinkcraft;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
@@ -263,6 +264,46 @@ public final class TeamManager {
             if (s == null) continue;
             Team t = board.getTeam("dc_" + s.id());
             if (t != null && !t.hasEntry(p.getName())) t.addEntry(p.getName());
+        }
+    }
+
+    /** Into the save file: on or off, the teams in play, everyone's team by UUID (offline too) and the points. */
+    void save(ConfigurationSection s) {
+        s.set("enabled", enabled);
+        List<String> act = new ArrayList<>();
+        for (Side side : active) act.add(side.name());
+        s.set("active", act);
+        for (Map.Entry<UUID, Side> e : sides.entrySet()) s.set("sides." + e.getKey(), e.getValue().name());
+        for (Map.Entry<Side, Integer> e : points.entrySet()) s.set("points." + e.getKey().name(), e.getValue());
+    }
+
+    /** Back from the save file. Players who are offline get their team when they rejoin (sideOf looks it up by UUID). */
+    void load(ConfigurationSection s) {
+        disable();
+        if (s == null || !s.getBoolean("enabled")) return;
+        enabled = true;
+        for (String n : s.getStringList("active")) {
+            Side side = Side.parse(n);
+            if (side != null && !active.contains(side)) active.add(side);
+        }
+        ConfigurationSection sd = s.getConfigurationSection("sides");
+        if (sd != null) {
+            for (String k : sd.getKeys(false)) {
+                Side side = Side.parse(sd.getString(k));
+                if (side == null) continue;
+                try {
+                    sides.put(UUID.fromString(k), side);
+                } catch (IllegalArgumentException ignored) {
+                    // not a UUID: skip it
+                }
+            }
+        }
+        ConfigurationSection pt = s.getConfigurationSection("points");
+        if (pt != null) {
+            for (String k : pt.getKeys(false)) {
+                Side side = Side.parse(k);
+                if (side != null) points.put(side, pt.getInt(k));
+            }
         }
     }
 

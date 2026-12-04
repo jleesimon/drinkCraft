@@ -18,7 +18,7 @@ import java.util.Locale;
 public final class DrinkCraft extends JavaPlugin implements TabCompleter {
 
     private static final List<String> SUBCOMMANDS =
-            List.of("start", "mode", "story", "join", "end", "pause", "resume", "lobby", "spin", "skip", "hitman", "legendary", "team", "stop", "auto", "scores", "odds", "tasks", "reset", "reload");
+            List.of("start", "mode", "story", "join", "end", "pause", "resume", "lobby", "spin", "skip", "hitman", "legendary", "team", "stop", "auto", "scores", "odds", "tasks", "reset", "reload", "restore");
 
     private GameManager game;
 
@@ -30,12 +30,17 @@ public final class DrinkCraft extends JavaPlugin implements TabCompleter {
         game.loadConfig();
         game.setupScoreboard();
         game.setupLobby();
+        game.logSave(); // a game saved before a crash or restart is waiting for /drink restore
         getServer().getPluginManager().registerEvents(new TaskListener(this, game), this);
         getServer().getPluginManager().registerEvents(game.luckyBlocks(), this);
         var cmd = getCommand("drink");
         if (cmd != null) cmd.setTabCompleter(this);
         getLogger().info("DrinkCraft ready - /drink spin to start. Drink responsibly!");
     }
+
+    /** Lets a player end, reset or reload a running game. Ops have it by default (plugin.yml). */
+    static final String ADMIN_PERMISSION = "drinkcraft.admin";
+    private static final java.util.Set<String> ADMIN_ONLY = java.util.Set.of("end", "reset", "reload", "lobby", "restore");
 
     @Override
     public void onDisable() {
@@ -56,6 +61,12 @@ public final class DrinkCraft extends JavaPlugin implements TabCompleter {
             return true;
         }
         String sub = args.length == 0 ? "help" : args[0].toLowerCase(Locale.ROOT);
+        // Commands that throw away a game in progress are for admins only (ops by default), so a
+        // stray /drink end, or an old button clicked in chat, can't wipe everyone's progress.
+        if (ADMIN_ONLY.contains(sub) && !sender.hasPermission(ADMIN_PERMISSION)) {
+            sender.sendMessage(Component.text("Only admins can use /drink " + sub + " - it changes the game for everyone.", NamedTextColor.RED));
+            return true;
+        }
         switch (sub) {
             case "start" -> {
                 if (args.length < 2) {
@@ -194,6 +205,10 @@ public final class DrinkCraft extends JavaPlugin implements TabCompleter {
                 }
             }
             case "end" -> game.endGame();
+            case "restore" -> {
+                String err = game.restoreGame();
+                if (err != null) sender.sendMessage(Component.text(err, NamedTextColor.RED));
+            }
             case "pause", "resume" -> {
                 boolean force = args.length >= 2 && args[1].equalsIgnoreCase("now") && sender.isOp();
                 String err = game.votePause(sender, sub.equals("resume"), force);
@@ -322,9 +337,10 @@ public final class DrinkCraft extends JavaPlugin implements TabCompleter {
                 sender.sendMessage(Component.text(" /drink mode [classic|story] - the next game's mode (story: all the way to the dragon)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink story - where the story is (ops: next | phase <chapter> to move it along)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink join <team> - pick your team while teams are being chosen", NamedTextColor.YELLOW));
-                sender.sendMessage(Component.text(" /drink end - end the night: awards and final scores", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text(" /drink end - end the night: awards and final scores (admins)", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text(" /drink restore - carry on the saved game after a crash or restart (admins)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink team <player> <team> - move someone to another team", NamedTextColor.YELLOW));
-                sender.sendMessage(Component.text(" /drink lobby - everyone back to adventure mode until the next start", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text(" /drink lobby - everyone back to adventure mode until the next start (admins)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink pause | resume - vote to pause or resume the game (ops: add 'now' to skip the vote)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink spin [tier] [task] - spin a new task (tier forces a rarity, task picks one - Tab lists them)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink skip - cancel this task and spin again", NamedTextColor.YELLOW));
@@ -332,7 +348,7 @@ public final class DrinkCraft extends JavaPlugin implements TabCompleter {
                 sender.sendMessage(Component.text(" /drink legendary [new|skip|stop] - background legendary challenges", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink stop - cancel the round (no drinks)", NamedTextColor.YELLOW));
                 sender.sendMessage(Component.text(" /drink auto <minutes|off> - auto-spin", NamedTextColor.YELLOW));
-                sender.sendMessage(Component.text(" /drink scores | odds | tasks | reset | reload", NamedTextColor.YELLOW));
+                sender.sendMessage(Component.text(" /drink scores | odds | tasks  (admins: reset | reload)", NamedTextColor.YELLOW));
             }
         }
         return true;

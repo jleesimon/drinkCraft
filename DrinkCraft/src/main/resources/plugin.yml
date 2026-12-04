@@ -8,7 +8,7 @@ authors: [DrinkCraft]
 commands:
   drink:
     description: DrinkCraft game controls
-    usage: /drink <start [ffa|teams]|mode [classic|story]|story [next|phase]|end|pause|resume|lobby|team|spin [tier]|skip|stop|auto|scores|odds|tasks|reset|reload>
+    usage: /drink <start [ffa|teams]|mode [classic|story]|story [next|phase]|end|restore|pause|resume|lobby|team|spin [tier]|skip|stop|auto|scores|odds|tasks|reset|reload>
     aliases: [dc]
     permission: drinkcraft.use
 
@@ -21,3 +21,6 @@ permissions:
   drinkcraft.use:
     description: Use /drink commands
     default: true
+  drinkcraft.admin:
+    description: /drink end, restore, reset, reload and lobby - commands that end, replace or reset a running game
+    default: op

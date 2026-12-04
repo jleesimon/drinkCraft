@@ -52,9 +52,10 @@ To let friends join:
 | `/drink team <player> <team>` | Moves a player to another team |
 | `/skip` | **Everyone gets one per game.** Rerolls the current task for everyone, no drinks |
 | `/drink pause` / `resume` | Votes to pause or resume. It passes when half the players have voted. While paused, every timer stops, mobs and the world freeze, nothing counts, and everyone is held in place and can't be hurt. Ops can add `now` to skip the vote |
-| `/drink lobby` | Puts everyone back in adventure mode until the next start |
+| `/drink lobby` | **Admins only.** Puts everyone back in adventure mode until the next start |
 | (automatic) | A game started with `/drink start` ends when 3 legendaries have been completed, or after 1 hour 30 minutes, whichever comes first. The time left shows on the sidebar, with warnings at 30, 15, 5 and 1 minutes. Pauses don't count. (In story mode the dragon ends the game instead) |
-| `/drink end` | Ends the night: the awards ceremony, then final scores |
+| `/drink end` | **Admins only.** Ends the night: the awards ceremony, then final scores |
+| `/drink restore` | **Admins only.** Carries on the game that was running when the server crashed or stopped: scores, teams, skips, the clock and the story come back, and auto-roll picks up again. The round that was running is lost. Only works while no game is running |
 | `/drink spin` | Rolls a rarity, then a task, and starts a round |
 | `/drink spin legendary` | Forces a tier (good for testing each animation) |
 | `/drink spin <tier> <task>` | Spins that exact task, e.g. `/drink spin rare craft_a_cake`. Press Tab after the tier to list them |
@@ -68,11 +69,13 @@ To let friends join:
 | `/drink stop` | Cancels the round (no drinks) |
 | `/drink auto 10` | Rolls a new task 10 seconds after each one ends (default 3; `/drink auto off` turns it off) |
 | `/drink scores` | Shows wins and drinks per player |
-| `/drink reset` | Resets scores |
+| `/drink reset` | **Admins only.** Resets scores |
 | `/drink tasks` | Lists every task, grouped by tier |
-| `/drink reload` | Reloads `config.yml` after you edit it |
+| `/drink reload` | **Admins only.** Reloads `config.yml` after you edit it |
 
 `/dc` is a shortcut for `/drink`.
+
+"Admins" means ops, or anyone given the `drinkcraft.admin` permission. These commands end, replace or reset a running game, so a stray command or an old button in chat can't wipe it. `/drink start` is also refused while a game is running.
 
 ### Rarity tiers
 Each spin rolls a rarity first, then picks a task from that tier.
@@ -219,6 +222,9 @@ From the gathering on:
 
 #### How the game ends
 The dragon ends the game. Whoever killed it wins **Slay the dragon** (if nobody got the final hit, it goes to the last player who hit it in the 10 seconds before, or else whoever did the most damage). The awards ceremony follows a few seconds later, and Dragon Slayer is one of the awards. The 90-minute limit and the 3-legendary rule don't apply in story mode. If you want a hard limit anyway, set `story.max-minutes`.
+
+#### Crashes and restarts
+A running game (story or classic) is saved to `plugins/DrinkCraft/game-save.yml` when it starts, at every chapter change and story beat, after every round, every minute, and when the server stops. After a crash or restart, admins who join get a **[ RESTORE ]** button in chat; clicking it, or typing `/drink restore`, carries the game on where it was: the chapter, the story beats done so far, the End portal, scores, teams, skips and the time played. Nobody is teleported and inventories are left alone. The round that was running is lost, and a legendary or milestone that was running starts again from zero (story legendaries get their reveal again). Ending the game with `/drink end`, or finishing it, deletes the save.
 
 #### What can come up when
 - **Arena** only comes up in chapter 1, while everyone is in the Overworld.
